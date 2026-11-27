@@ -3,9 +3,9 @@ import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:camera/camera.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
@@ -368,9 +368,9 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
       await _speech.listen(
         onResult: _onCaptureSpeechResult,
-        listenFor: const Duration(seconds: 15),
-        pauseFor: const Duration(seconds: 4),
         listenOptions: SpeechListenOptions(
+          listenFor: const Duration(seconds: 15),
+          pauseFor: const Duration(seconds: 4),
           listenMode: ListenMode.confirmation,
           partialResults: true,
           cancelOnError: true,
@@ -485,9 +485,9 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
     await _speech.listen(
       onResult: _onDecisionSpeechResult,
-      listenFor: const Duration(seconds: 15),
-      pauseFor: const Duration(seconds: 4),
       listenOptions: SpeechListenOptions(
+        listenFor: const Duration(seconds: 15),
+        pauseFor: const Duration(seconds: 4),
         listenMode: ListenMode.confirmation,
         partialResults: true,
         cancelOnError: true,
@@ -535,9 +535,9 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       _commandHandled = false;
       await _speech.listen(
         onResult: _onDecisionSpeechResult,
-        listenFor: const Duration(seconds: 12),
-        pauseFor: const Duration(seconds: 4),
         listenOptions: SpeechListenOptions(
+          listenFor: const Duration(seconds: 12),
+          pauseFor: const Duration(seconds: 4),
           listenMode: ListenMode.confirmation,
           partialResults: true,
           cancelOnError: true,

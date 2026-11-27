@@ -12,6 +12,7 @@ dependencies:
   audioplayers: ^6.1.0
   camera: ^0.11.3+1
   flutter_tts: ^4.2.5
+  material_ui: ^1.0.0
   permission_handler: ^11.3.1
   shared_preferences: ^2.3.2
   speech_to_text: ^7.3.0
