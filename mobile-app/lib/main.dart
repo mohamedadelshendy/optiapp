@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:camera/camera.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -52,6 +53,7 @@ enum CapturePhase {
   confirmingPrompt,
   listeningForDecision,
   sending,
+  sendFailed,
   permissionError,
 }
 
@@ -132,6 +134,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
   Future<void> _bootstrap() async {
     await _loadSettings();
+    unawaited(_warmUpConnection());
     await _initTts();
 
     final granted = await _ensurePermissions();
@@ -156,6 +159,14 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       subtitle: 'Tap anywhere on this box to activate voice capture.',
     );
     await _speak('Ready. Tap the screen and say Capture.');
+  }
+
+  Future<void> _warmUpConnection() async {
+    await _transport.warmUpDiscovery(
+      manualIp: _manualIp,
+      tcpPort: _tcpPort,
+      udpPort: _udpPort,
+    );
   }
 
   Future<void> _loadSettings() async {
@@ -187,6 +198,8 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       _udpPort = udpPort;
       _targetFolder = targetFolder.trim();
     });
+    _transport.invalidateCache();
+    unawaited(_warmUpConnection());
   }
 
   Future<bool> _ensurePermissions() async {
@@ -201,7 +214,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
   Future<void> _initTts() async {
     await _tts.setLanguage('en-US');
-    await _tts.setSpeechRate(0.5);
+    await _tts.setSpeechRate(0.52);
     await _tts.setVolume(1.0);
     await _tts.setPitch(1.0);
     await _tts.awaitSpeakCompletion(true);
@@ -226,7 +239,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
       final controller = CameraController(
         rearCamera,
-        ResolutionPreset.max,
+        ResolutionPreset.veryHigh,
         enableAudio: false,
         imageFormatGroup: ImageFormatGroup.jpeg,
       );
@@ -265,12 +278,13 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   }
 
   void _onSpeechStatus(String status) {
-    if (!mounted || _commandHandled) return;
+    if (!mounted || _isBusy || _commandHandled) return;
 
     if (status == 'done' || status == 'notListening') {
       if (_phase == CapturePhase.listeningForCapture) {
         _handleCaptureListenTimeout();
-      } else if (_phase == CapturePhase.listeningForDecision) {
+      } else if (_phase == CapturePhase.listeningForDecision ||
+          _phase == CapturePhase.sendFailed) {
         _handleDecisionListenTimeout();
       }
     }
@@ -331,6 +345,12 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
         _pendingPhotoBytes != null) {
       await _speech.stop();
       await _promptAndListenForDecision();
+      return;
+    }
+
+    if (_phase == CapturePhase.sendFailed && _pendingPhotoBytes != null) {
+      await _speech.stop();
+      await _sendPendingPhoto();
       return;
     }
 
@@ -422,7 +442,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       _setPhase(
         CapturePhase.capturing,
         headline: 'CAPTURING PHOTO...',
-        subtitle: 'Hold steady while autofocus captures at full resolution.',
+        subtitle: 'Hold steady while capturing photo...',
       );
 
       var controller = _cameraController;
@@ -441,14 +461,13 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
         return;
       }
 
-      await _configureAutoFocusAndFlash(controller);
       final xFile = await controller.takePicture();
-      final bytes = await xFile.readAsBytes();
+      final bytes = await _compressCapturedPhoto(xFile);
 
       await _discardPendingPhotoFile();
-      _pendingPhotoFile = xFile;
       _pendingPhotoBytes = bytes;
       _decisionRetryCount = 0;
+      await _deleteXFile(xFile);
 
       await HapticFeedback.mediumImpact();
       await _promptAndListenForDecision();
@@ -463,6 +482,33 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
     } finally {
       _isBusy = false;
     }
+  }
+
+  Future<Uint8List> _compressCapturedPhoto(XFile xFile) async {
+    try {
+      final compressed = await FlutterImageCompress.compressWithFile(
+        xFile.path,
+        minWidth: 1280,
+        minHeight: 1280,
+        quality: 82,
+        format: CompressFormat.jpeg,
+        autoCorrectionAngle: true,
+        keepExif: false,
+      );
+      if (compressed != null && compressed.isNotEmpty) {
+        return compressed;
+      }
+    } catch (e) {
+      debugPrint('Image compression fallback to raw file: $e');
+    }
+    return xFile.readAsBytes();
+  }
+
+  String _formatByteSize(int byteCount) {
+    if (byteCount < 1024 * 1024) {
+      return '${(byteCount / 1024).round()} KB';
+    }
+    return '${(byteCount / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
   Future<void> _promptAndListenForDecision() async {
@@ -496,20 +542,25 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   }
 
   void _onDecisionSpeechResult(SpeechRecognitionResult result) {
-    if (_commandHandled || _phase != CapturePhase.listeningForDecision) return;
+    if (_commandHandled ||
+        (_phase != CapturePhase.listeningForDecision &&
+            _phase != CapturePhase.sendFailed)) {
+      return;
+    }
 
     final spoken = result.recognizedWords.trim().toLowerCase();
     if (mounted) {
       setState(() => _recognizedPreview = spoken);
     }
 
-    if (_containsWord(spoken, const <String>['yes', 'send', 'yeah', 'yep'])) {
+    if (_containsWord(
+        spoken, const <String>['yes', 'send', 'yeah', 'yep', 'retry'])) {
       _commandHandled = true;
       unawaited(_sendPendingPhoto());
       return;
     }
 
-    if (_containsWord(spoken, const <String>['again', 'retake', 'no', 'retry'])) {
+    if (_containsWord(spoken, const <String>['again', 'retake', 'no'])) {
       _commandHandled = true;
       unawaited(_retakePendingPhoto());
       return;
@@ -521,13 +572,17 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   }
 
   void _handleDecisionListenTimeout() {
-    if (_commandHandled || _phase != CapturePhase.listeningForDecision) return;
+    if (_commandHandled ||
+        (_phase != CapturePhase.listeningForDecision &&
+            _phase != CapturePhase.sendFailed)) {
+      return;
+    }
     _commandHandled = true;
     unawaited(_retryDecisionOrPromptTap());
   }
 
   Future<void> _retryDecisionOrPromptTap() async {
-    if (_pendingPhotoBytes == null) return;
+    if (_pendingPhotoBytes == null || _phase == CapturePhase.sendFailed) return;
     if (_decisionRetryCount < 1) {
       _decisionRetryCount++;
       await _speak('Say Yes to send, or Again to retake.');
@@ -578,11 +633,11 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
     _isBusy = true;
     try {
       await _speech.stop();
-      final sizeMb = (bytes.length / (1024 * 1024)).toStringAsFixed(2);
+      final sizeLabel = _formatByteSize(bytes.length);
       _setPhase(
         CapturePhase.sending,
-        headline: 'SENDING ($sizeMb MB)...',
-        subtitle: 'Discovering desktop receiver on local Wi-Fi Hotspot...',
+        headline: 'SENDING ($sizeLabel)...',
+        subtitle: 'Sending photo to laptop receiver...',
       );
 
       final result = await _transport.sendPhoto(
@@ -601,22 +656,35 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
       _setPhase(
         CapturePhase.ready,
-        headline: 'PHOTO SENT',
+        headline: 'PHOTO SENT ($sizeLabel)',
         subtitle:
-            'Saved ${result.savedFileName} (${result.elapsed.inMilliseconds} ms). Tap to capture again.',
+            'Saved ${result.savedFileName} in ${result.elapsed.inMilliseconds} ms. Tap to capture again.',
       );
       await _speak('Photo sent successfully.');
     } catch (e) {
       debugPrint('Transfer error: $e');
+      _commandHandled = false;
       _setPhase(
-        CapturePhase.listeningForDecision,
+        CapturePhase.sendFailed,
         headline: 'SEND FAILED',
         subtitle:
-            'Could not reach desktop receiver. Tap to retry Yes or Again.',
+            'Tap screen to retry sending, or say "Again" to retake.',
       );
       await _speak(
-        'Failed to send photo. Check hotspot and desktop receiver, then tap screen to try again.',
+        'Could not send photo. Tap screen to retry, or say Again to retake.',
       );
+      if (mounted && _pendingPhotoBytes != null && _phase == CapturePhase.sendFailed) {
+        await _speech.listen(
+          onResult: _onDecisionSpeechResult,
+          listenOptions: SpeechListenOptions(
+            listenFor: const Duration(seconds: 12),
+            pauseFor: const Duration(seconds: 4),
+            listenMode: ListenMode.confirmation,
+            partialResults: true,
+            cancelOnError: true,
+          ),
+        );
+      }
     } finally {
       _isBusy = false;
     }
@@ -626,13 +694,17 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
     final file = _pendingPhotoFile;
     _pendingPhotoFile = null;
     if (file != null) {
-      try {
-        final diskFile = File(file.path);
-        if (await diskFile.exists()) {
-          await diskFile.delete();
-        }
-      } catch (_) {}
+      await _deleteXFile(file);
     }
+  }
+
+  Future<void> _deleteXFile(XFile file) async {
+    try {
+      final diskFile = File(file.path);
+      if (await diskFile.exists()) {
+        await diskFile.delete();
+      }
+    } catch (_) {}
   }
 
   bool _containsWord(String haystack, List<String> candidates) {
@@ -815,6 +887,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
         return const Color(0xFF00E676);
       case CapturePhase.initializing:
         return const Color(0xFFB0BEC5);
+      case CapturePhase.sendFailed:
       case CapturePhase.permissionError:
         return const Color(0xFFFF5252);
     }
@@ -835,6 +908,8 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
         return Icons.wifi_tethering;
       case CapturePhase.initializing:
         return Icons.hourglass_top;
+      case CapturePhase.sendFailed:
+        return Icons.refresh;
       case CapturePhase.permissionError:
         return Icons.warning_amber_rounded;
     }

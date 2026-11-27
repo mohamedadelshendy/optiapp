@@ -31,8 +31,8 @@ class TransferResult {
   });
 }
 
-/// Handles zero-config UDP Hotspot server discovery and framed low-latency TCP
-/// JPEG transfer to the Rust desktop receiver.
+/// Handles zero-config UDP Hotspot server discovery with endpoint caching
+/// and single-write framed TCP JPEG transfer to the Rust desktop receiver.
 class HotspotTransport {
   static const String defaultHotspotGateway = '192.168.137.1';
   static const int defaultTcpPort = 8080;
@@ -40,6 +40,33 @@ class HotspotTransport {
   static const String discoveryPing = 'DISCOVER_CAPTURE_SERVER';
   static const List<int> magicBytes = <int>[0x4F, 0x50, 0x54, 0x49]; // "OPTI"
   static const int protocolVersion = 1;
+
+  DiscoveredServer? _cachedServer;
+  int? _cachedUdpPort;
+
+  void invalidateCache() {
+    _cachedServer = null;
+    _cachedUdpPort = null;
+  }
+
+  /// Warms up UDP server discovery in the background so sending requires 0ms
+  /// discovery wait when the user confirms a photo.
+  Future<void> warmUpDiscovery({
+    String manualIp = '',
+    int tcpPort = defaultTcpPort,
+    int udpPort = defaultUdpPort,
+  }) async {
+    try {
+      await discoverServer(
+        manualIp: manualIp,
+        manualTcpPort: tcpPort,
+        udpPort: udpPort,
+        useCache: false,
+      );
+    } catch (_) {
+      // Best-effort background warmup.
+    }
+  }
 
   /// Parses the UDP discovery response into a TCP port number.
   /// Accepts both `"8080"` and `"CAPTURE_SERVER:8080"`.
@@ -91,7 +118,8 @@ class HotspotTransport {
     String manualIp = '',
     int manualTcpPort = defaultTcpPort,
     int udpPort = defaultUdpPort,
-    Duration timeout = const Duration(milliseconds: 1400),
+    Duration timeout = const Duration(milliseconds: 700),
+    bool useCache = true,
   }) async {
     final trimmedIp = manualIp.trim();
     if (trimmedIp.isNotEmpty) {
@@ -100,6 +128,10 @@ class HotspotTransport {
         tcpPort: manualTcpPort,
         usedFallback: false,
       );
+    }
+
+    if (useCache && _cachedServer != null && _cachedUdpPort == udpPort) {
+      return _cachedServer!;
     }
 
     RawDatagramSocket? socket;
@@ -141,7 +173,7 @@ class HotspotTransport {
       }
 
       sendPings();
-      final retryTimer = Timer(const Duration(milliseconds: 400), sendPings);
+      final retryTimer = Timer(const Duration(milliseconds: 220), sendPings);
       final timeoutTimer = Timer(timeout, () {
         if (!completer.isCompleted) {
           completer.complete(null);
@@ -154,6 +186,8 @@ class HotspotTransport {
       await sub.cancel();
 
       if (found != null) {
+        _cachedServer = found;
+        _cachedUdpPort = udpPort;
         return found;
       }
     } catch (_) {
@@ -162,14 +196,18 @@ class HotspotTransport {
       socket?.close();
     }
 
-    return DiscoveredServer(
+    final fallback = DiscoveredServer(
       host: defaultHotspotGateway,
       tcpPort: manualTcpPort,
       usedFallback: true,
     );
+    _cachedServer = fallback;
+    _cachedUdpPort = udpPort;
+    return fallback;
   }
 
-  /// Sends full-resolution JPEG bytes to the Rust desktop server and awaits ACK.
+  /// Sends JPEG bytes to the Rust desktop server using the cached route first
+  /// (falling back to fresh discovery on stale socket failure) and awaits ACK.
   Future<TransferResult> sendPhoto({
     required Uint8List jpegBytes,
     String manualIp = '',
@@ -178,35 +216,74 @@ class HotspotTransport {
     String targetFolder = '',
   }) async {
     final stopwatch = Stopwatch()..start();
-    final server = await discoverServer(
+    final header = buildTransferHeader(
+      fileSize: jpegBytes.length,
+      targetFolder: targetFolder,
+    );
+
+    final packetBuilder = BytesBuilder(copy: false)
+      ..add(header)
+      ..add(jpegBytes);
+    final packet = packetBuilder.takeBytes();
+
+    final usingAuto = manualIp.trim().isEmpty;
+    final hadCached = usingAuto && _cachedServer != null;
+
+    var server = await discoverServer(
       manualIp: manualIp,
       manualTcpPort: tcpPort,
       udpPort: udpPort,
+      useCache: true,
     );
 
+    try {
+      return await _transmitPacket(
+        server: server,
+        packet: packet,
+        payloadLen: jpegBytes.length,
+        stopwatch: stopwatch,
+      );
+    } catch (_) {
+      if (!hadCached) rethrow;
+      // Cached host/port may be stale after hotspot reconnect; rediscover once.
+      invalidateCache();
+      server = await discoverServer(
+        manualIp: manualIp,
+        manualTcpPort: tcpPort,
+        udpPort: udpPort,
+        useCache: false,
+      );
+      return await _transmitPacket(
+        server: server,
+        packet: packet,
+        payloadLen: jpegBytes.length,
+        stopwatch: stopwatch,
+      );
+    }
+  }
+
+  Future<TransferResult> _transmitPacket({
+    required DiscoveredServer server,
+    required Uint8List packet,
+    required int payloadLen,
+    required Stopwatch stopwatch,
+  }) async {
     final socket = await Socket.connect(
       server.host,
       server.tcpPort,
-      timeout: const Duration(seconds: 5),
+      timeout: const Duration(seconds: 3),
     );
 
     try {
       socket.setOption(SocketOption.tcpNoDelay, true);
-
-      final header = buildTransferHeader(
-        fileSize: jpegBytes.length,
-        targetFolder: targetFolder,
-      );
-
-      socket.add(header);
-      socket.add(jpegBytes);
+      socket.add(packet);
       await socket.flush();
 
       final ackLine = await utf8.decoder
           .bind(socket)
           .transform(const LineSplitter())
           .first
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 10));
 
       if (!ackLine.startsWith('OK')) {
         throw SocketException('Server rejected transfer: $ackLine');
@@ -221,7 +298,7 @@ class HotspotTransport {
         savedFileName: savedName,
         serverHost: server.host,
         serverPort: server.tcpPort,
-        bytesSent: jpegBytes.length,
+        bytesSent: payloadLen,
         elapsed: stopwatch.elapsed,
       );
     } finally {
@@ -235,10 +312,12 @@ class HotspotTransport {
     int tcpPort = defaultTcpPort,
     int udpPort = defaultUdpPort,
   }) async {
+    invalidateCache();
     final server = await discoverServer(
       manualIp: manualIp,
       manualTcpPort: tcpPort,
       udpPort: udpPort,
+      useCache: false,
     );
 
     final socket = await Socket.connect(

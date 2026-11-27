@@ -394,12 +394,14 @@ async fn handle_client(
 
     let elapsed = start.elapsed();
     let secs = elapsed.as_secs_f64().max(0.000_001);
-    let size_mb = (copied as f64) / (1024.0 * 1024.0);
+    let size_kb = (copied as f64) / 1024.0;
+    let size_mb = size_kb / 1024.0;
     let speed_mb_s = size_mb / secs;
 
     println!(
-        "[SAVED] {} | {:.2} MB | {:.1} ms ({:.2} MB/s) | from {}",
+        "[SAVED] {} | {:.0} KB ({:.2} MB) | {:.1} ms ({:.2} MB/s) | from {}",
         dest_path.display(),
+        size_kb,
         size_mb,
         elapsed.as_secs_f64() * 1000.0,
         speed_mb_s,
