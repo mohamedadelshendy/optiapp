@@ -1,0 +1,22 @@
+# Rust
+/desktop-receiver/target/
+/desktop-receiver/Cargo.lock
+/desktop-receiver/config.toml
+
+# Flutter / Dart / Android generated build outputs
+/mobile-app/.dart_tool/
+/mobile-app/.packages
+/mobile-app/build/
+/mobile-app/.flutter-plugins
+/mobile-app/.flutter-plugins-dependencies
+/mobile-app/android/.gradle/
+/mobile-app/android/local.properties
+/mobile-app/android/app/debug/
+/mobile-app/android/app/profile/
+/mobile-app/android/app/release/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

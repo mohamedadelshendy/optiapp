@@ -1,0 +1,18 @@
+[package]
+name = "desktop-receiver"
+version = "1.0.0"
+edition = "2021"
+description = "Ultra-fast local Wi-Fi Hotspot UDP discovery & TCP image receiver for visually impaired capture workflow"
+
+[dependencies]
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.40", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

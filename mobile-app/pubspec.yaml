@@ -1,0 +1,25 @@
+name: optiapp_mobile
+description: Accessible offline-first Wi-Fi Hotspot voice-controlled camera capture and transfer app for visually impaired users.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  audioplayers: ^6.1.0
+  camera: ^0.11.3+1
+  flutter_tts: ^4.2.5
+  permission_handler: ^11.3.1
+  shared_preferences: ^2.3.2
+  speech_to_text: ^7.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ">=4.0.0 <7.0.0"
+
+flutter:
+  uses-material-design: true

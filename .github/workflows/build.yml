@@ -1,0 +1,130 @@
+name: Build & Release OptiCapture
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-receiver:
+    name: Build Windows Desktop Receiver (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-receiver
+
+      - name: Run unit & integration tests
+        working-directory: desktop-receiver
+        run: cargo test --verbose
+
+      - name: Build release executable
+        working-directory: desktop-receiver
+        run: cargo build --release
+
+      - name: Upload desktop-receiver.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-receiver-windows
+          path: desktop-receiver/target/release/desktop-receiver.exe
+          if-no-files-found: error
+
+  build-android-app:
+    name: Build Accessible Android App (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter SDK (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android Gradle scaffold and apply manifest & SDK settings
+        working-directory: mobile-app
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
+          flutter create --platforms=android --org com.optiapp --project-name optiapp_mobile .
+          cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle.kts
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/g' android/app/build.gradle.kts
+            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/g' android/app/build.gradle
+            sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle
+            sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 35/g' android/app/build.gradle
+          fi
+
+      - name: Install Flutter dependencies
+        working-directory: mobile-app
+        run: flutter pub get
+
+      - name: Run Flutter analyzer and tests
+        working-directory: mobile-app
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build release APK
+        working-directory: mobile-app
+        run: flutter build apk --release
+
+      - name: Upload app-release.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: optiapp-android-apk
+          path: mobile-app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release Assets
+    needs: [build-windows-receiver, build-android-app]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows executable artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-receiver-windows
+          path: release-assets
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: optiapp-android-apk
+          path: release-assets
+
+      - name: Create GitHub Release with .exe and .apk
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          name: OptiCapture ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          generate_release_notes: true
+          files: |
+            release-assets/desktop-receiver.exe
+            release-assets/app-release.apk
