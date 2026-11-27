@@ -2,7 +2,7 @@
 # Place as `config.toml` next to desktop-receiver.exe or pass `--config <path>`.
 
 # Default folder where captured photos are saved (created automatically if missing)
-output_dir = "C:\\Captured_Photos"
+output_dir = "C:\\Users\\QS\\Desktop\\detectmoney\\my_photos"
 
 # TCP port for high-speed JPEG transfer
 tcp_port = 8080

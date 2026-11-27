@@ -61,7 +61,7 @@ impl AppConfig {
     fn default_output_dir() -> PathBuf {
         #[cfg(windows)]
         {
-            PathBuf::from(r"C:\Captured_Photos")
+            PathBuf::from(r"C:\Users\QS\Desktop\detectmoney\my_photos")
         }
         #[cfg(not(windows))]
         {

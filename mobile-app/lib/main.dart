@@ -716,7 +716,8 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
                       controller: folderController,
                       decoration: const InputDecoration(
                         labelText: 'Target Folder Override (optional)',
-                        hintText: r'Server default (C:\Captured_Photos)',
+                        hintText:
+                            r'Server default (C:\Users\QS\Desktop\detectmoney\my_photos)',
                         border: OutlineInputBorder(),
                       ),
                     ),
