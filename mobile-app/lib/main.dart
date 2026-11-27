@@ -9,6 +9,7 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
@@ -75,6 +76,9 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   late final Uint8List _successChime;
 
   CameraController? _cameraController;
+  int _cameraEpoch = 0;
+  bool _isInitializingCamera = false;
+
   CapturePhase _phase = CapturePhase.initializing;
   String _statusHeadline = 'INITIALIZING';
   String _statusSubtitle = 'Preparing camera and voice assistant...';
@@ -82,8 +86,12 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
   bool _speechAvailable = false;
   bool _commandHandled = false;
+  bool _hasEnteredListening = false;
   bool _isBusy = false;
+  int _listenSessionId = 0;
   int _decisionRetryCount = 0;
+  Timer? _listenGraceTimer;
+  Timer? _listenWatchdogTimer;
 
   XFile? _pendingPhotoFile;
   Uint8List? _pendingPhotoBytes;
@@ -110,20 +118,26 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final controller = _cameraController;
-    if (controller == null || !controller.value.isInitialized) return;
-
-    if (state == AppLifecycleState.inactive) {
-      controller.dispose();
-      _cameraController = null;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      final controller = _cameraController;
+      if (controller != null) {
+        _cameraController = null;
+        if (mounted) setState(() {});
+        unawaited(controller.dispose());
+      }
     } else if (state == AppLifecycleState.resumed) {
-      _initCamera();
+      final controller = _cameraController;
+      if (controller == null || !controller.value.isInitialized) {
+        unawaited(_initCamera());
+      }
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _cancelListenTimers();
     _speech.cancel();
     _tts.stop();
     _audioPlayer.dispose();
@@ -135,6 +149,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   Future<void> _bootstrap() async {
     await _loadSettings();
     unawaited(_warmUpConnection());
+    await _configureAudioPlayer();
     await _initTts();
 
     final granted = await _ensurePermissions();
@@ -212,6 +227,30 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
     return camOk && micOk;
   }
 
+  Future<void> _configureAudioPlayer() async {
+    try {
+      await _audioPlayer.setAudioContext(
+        AudioContext(
+          android: const AudioContextAndroid(
+            isSpeakerphoneOn: true,
+            stayAwake: false,
+            contentType: AndroidContentType.sonification,
+            usageType: AndroidUsageType.assistanceSonification,
+            audioFocus: AndroidAudioFocus.none,
+          ),
+          iOS: const AudioContextIOS(
+            category: AVAudioSessionCategory.ambient,
+            options: <AVAudioSessionOptions>{
+              AVAudioSessionOptions.mixWithOthers,
+            },
+          ),
+        ),
+      );
+    } catch (e) {
+      debugPrint('AudioContext config warning: $e');
+    }
+  }
+
   Future<void> _initTts() async {
     await _tts.setLanguage('en-US');
     await _tts.setSpeechRate(0.52);
@@ -221,7 +260,16 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   }
 
   Future<void> _initCamera() async {
+    if (_isInitializingCamera) return;
+    _isInitializingCamera = true;
     try {
+      final previous = _cameraController;
+      if (previous != null) {
+        _cameraController = null;
+        if (mounted) setState(() {});
+        await previous.dispose();
+      }
+
       final cameras = await availableCameras();
       if (cameras.isEmpty) {
         _setPhase(
@@ -253,9 +301,12 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       }
       setState(() {
         _cameraController = controller;
+        _cameraEpoch++;
       });
     } catch (e) {
       debugPrint('Camera initialization error: $e');
+    } finally {
+      _isInitializingCamera = false;
     }
   }
 
@@ -271,29 +322,130 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
   Future<void> _initSpeech() async {
     _speechAvailable = await _speech.initialize(
       onStatus: _onSpeechStatus,
-      onError: (err) {
-        debugPrint('Speech error: ${err.errorMsg} (permanent=${err.permanent})');
-      },
+      onError: _onSpeechError,
     );
   }
 
+  void _cancelListenTimers() {
+    _listenGraceTimer?.cancel();
+    _listenGraceTimer = null;
+    _listenWatchdogTimer?.cancel();
+    _listenWatchdogTimer = null;
+  }
+
   void _onSpeechStatus(String status) {
-    if (!mounted || _isBusy || _commandHandled) return;
+    if (!mounted) return;
+    if (status == 'listening') {
+      _hasEnteredListening = true;
+      return;
+    }
+
+    if (_isBusy || _commandHandled || !_hasEnteredListening) return;
 
     if (status == 'done' || status == 'notListening') {
+      final sessionId = _listenSessionId;
+      _listenGraceTimer?.cancel();
+      // Give Android SpeechRecognizer ~400ms to deliver final onResults
+      // after onEndOfSpeech/notListening fires.
+      _listenGraceTimer = Timer(const Duration(milliseconds: 400), () {
+        if (!mounted ||
+            _commandHandled ||
+            _isBusy ||
+            sessionId != _listenSessionId) {
+          return;
+        }
+        _triggerPhaseTimeout();
+      });
+    }
+  }
+
+  void _onSpeechError(SpeechRecognitionError err) {
+    if (!mounted) return;
+    final msg = err.errorMsg;
+    final permanent = err.permanent;
+    debugPrint('Speech error: $msg (permanent=$permanent)');
+
+    if (permanent) {
+      _speechAvailable = false;
+    }
+
+    if (_commandHandled || _isBusy) return;
+
+    if (msg == 'error_busy' || msg == 'error_client') {
+      final sessionId = _listenSessionId;
+      unawaited(_recoverBusyRecognizer(sessionId));
+      return;
+    }
+
+    if (msg == 'error_no_match' || msg == 'error_speech_timeout') {
+      _cancelListenTimers();
+      _triggerPhaseTimeout();
+    }
+  }
+
+  Future<void> _recoverBusyRecognizer(int sessionId) async {
+    try {
+      await _speech.cancel();
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (!mounted || _commandHandled || sessionId != _listenSessionId) return;
+
       if (_phase == CapturePhase.listeningForCapture) {
-        _handleCaptureListenTimeout();
+        await _openRecognizer(
+          sessionId: sessionId,
+          onResult: _onCaptureSpeechResult,
+          listenFor: const Duration(seconds: 15),
+        );
       } else if (_phase == CapturePhase.listeningForDecision ||
           _phase == CapturePhase.sendFailed) {
-        _handleDecisionListenTimeout();
+        await _openRecognizer(
+          sessionId: sessionId,
+          onResult: _onDecisionSpeechResult,
+          listenFor: const Duration(seconds: 15),
+        );
       }
+    } catch (e) {
+      debugPrint('Recognizer recovery failed: $e');
     }
+  }
+
+  void _triggerPhaseTimeout() {
+    if (_phase == CapturePhase.listeningForCapture) {
+      _handleCaptureListenTimeout();
+    } else if (_phase == CapturePhase.listeningForDecision ||
+        _phase == CapturePhase.sendFailed) {
+      _handleDecisionListenTimeout();
+    }
+  }
+
+  Future<void> _openRecognizer({
+    required int sessionId,
+    required void Function(SpeechRecognitionResult) onResult,
+    required Duration listenFor,
+  }) async {
+    _cancelListenTimers();
+    _hasEnteredListening = false;
+    _listenWatchdogTimer = Timer(listenFor + const Duration(seconds: 2), () {
+      if (!mounted || _commandHandled || sessionId != _listenSessionId) return;
+      _triggerPhaseTimeout();
+    });
+
+    await _speech.listen(
+      onResult: onResult,
+      listenOptions: SpeechListenOptions(
+        listenFor: listenFor,
+        pauseFor: const Duration(seconds: 4),
+        listenMode: ListenMode.confirmation,
+        partialResults: true,
+        cancelOnError: true,
+      ),
+    );
   }
 
   Future<void> _speak(String message) async {
     try {
+      _cancelListenTimers();
       if (_speech.isListening) {
-        await _speech.stop();
+        await _speech.cancel();
       }
       await _tts.stop();
       await _tts.speak(message);
@@ -374,11 +526,21 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
     _isBusy = true;
     try {
+      _cancelListenTimers();
+      await _tts.stop();
+      if (_speech.isListening) {
+        await _speech.cancel();
+        await Future<void>.delayed(const Duration(milliseconds: 140));
+      }
+
       await HapticFeedback.heavyImpact();
       await _playChime(_activationChime);
-      // Brief pause so the chime does not bleed into speech recognition.
-      await Future<void>.delayed(const Duration(milliseconds: 220));
+      // Wait for chime audio to finish before opening the microphone.
+      await Future<void>.delayed(const Duration(milliseconds: 260));
 
+      if (!mounted) return;
+      _listenSessionId++;
+      final sessionId = _listenSessionId;
       _commandHandled = false;
       _setPhase(
         CapturePhase.listeningForCapture,
@@ -386,15 +548,10 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
         subtitle: 'Say "Capture" now to take a photo.',
       );
 
-      await _speech.listen(
+      await _openRecognizer(
+        sessionId: sessionId,
         onResult: _onCaptureSpeechResult,
-        listenOptions: SpeechListenOptions(
-          listenFor: const Duration(seconds: 15),
-          pauseFor: const Duration(seconds: 4),
-          listenMode: ListenMode.confirmation,
-          partialResults: true,
-          cancelOnError: true,
-        ),
+        listenFor: const Duration(seconds: 15),
       );
     } finally {
       _isBusy = false;
@@ -411,11 +568,13 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
 
     if (_containsWord(spoken, const <String>['capture', 'shoot', 'photo'])) {
       _commandHandled = true;
+      _cancelListenTimers();
       unawaited(_executePhotoCapture());
       return;
     }
 
     if (result.finalResult) {
+      _cancelListenTimers();
       _handleCaptureListenTimeout();
     }
   }
@@ -462,6 +621,11 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       }
 
       final xFile = await controller.takePicture();
+      if (controller.value.isPreviewPaused) {
+        try {
+          await controller.resumePreview();
+        } catch (_) {}
+      }
       final bytes = await _compressCapturedPhoto(xFile);
 
       await _discardPendingPhotoFile();
@@ -523,21 +687,19 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
     if (!mounted || _pendingPhotoBytes == null) return;
 
     await HapticFeedback.selectionClick();
+    _listenSessionId++;
+    final sessionId = _listenSessionId;
+    _commandHandled = false;
     _setPhase(
       CapturePhase.listeningForDecision,
       headline: 'SAY "YES" OR "AGAIN"',
       subtitle: 'Listening: Say "Yes" to send, or "Again" to retake.',
     );
 
-    await _speech.listen(
+    await _openRecognizer(
+      sessionId: sessionId,
       onResult: _onDecisionSpeechResult,
-      listenOptions: SpeechListenOptions(
-        listenFor: const Duration(seconds: 15),
-        pauseFor: const Duration(seconds: 4),
-        listenMode: ListenMode.confirmation,
-        partialResults: true,
-        cancelOnError: true,
-      ),
+      listenFor: const Duration(seconds: 15),
     );
   }
 
@@ -556,17 +718,20 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
     if (_containsWord(
         spoken, const <String>['yes', 'send', 'yeah', 'yep', 'retry'])) {
       _commandHandled = true;
+      _cancelListenTimers();
       unawaited(_sendPendingPhoto());
       return;
     }
 
     if (_containsWord(spoken, const <String>['again', 'retake', 'no'])) {
       _commandHandled = true;
+      _cancelListenTimers();
       unawaited(_retakePendingPhoto());
       return;
     }
 
     if (result.finalResult) {
+      _cancelListenTimers();
       _handleDecisionListenTimeout();
     }
   }
@@ -578,6 +743,7 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       return;
     }
     _commandHandled = true;
+    _cancelListenTimers();
     unawaited(_retryDecisionOrPromptTap());
   }
 
@@ -587,16 +753,13 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       _decisionRetryCount++;
       await _speak('Say Yes to send, or Again to retake.');
       if (!mounted || _pendingPhotoBytes == null) return;
+      _listenSessionId++;
+      final sessionId = _listenSessionId;
       _commandHandled = false;
-      await _speech.listen(
+      await _openRecognizer(
+        sessionId: sessionId,
         onResult: _onDecisionSpeechResult,
-        listenOptions: SpeechListenOptions(
-          listenFor: const Duration(seconds: 12),
-          pauseFor: const Duration(seconds: 4),
-          listenMode: ListenMode.confirmation,
-          partialResults: true,
-          cancelOnError: true,
-        ),
+        listenFor: const Duration(seconds: 12),
       );
     } else {
       _setPhase(
@@ -673,16 +836,16 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
       await _speak(
         'Could not send photo. Tap screen to retry, or say Again to retake.',
       );
-      if (mounted && _pendingPhotoBytes != null && _phase == CapturePhase.sendFailed) {
-        await _speech.listen(
+      if (mounted &&
+          _pendingPhotoBytes != null &&
+          _phase == CapturePhase.sendFailed) {
+        _listenSessionId++;
+        final sessionId = _listenSessionId;
+        _commandHandled = false;
+        await _openRecognizer(
+          sessionId: sessionId,
           onResult: _onDecisionSpeechResult,
-          listenOptions: SpeechListenOptions(
-            listenFor: const Duration(seconds: 12),
-            pauseFor: const Duration(seconds: 4),
-            listenMode: ListenMode.confirmation,
-            partialResults: true,
-            cancelOnError: true,
-          ),
+          listenFor: const Duration(seconds: 12),
         );
       }
     } finally {
@@ -983,21 +1146,24 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
                         fit: StackFit.expand,
                         children: <Widget>[
                           if (showCameraPreview)
-                            IgnorePointer(
-                              child: Opacity(
-                                opacity: 0.22,
-                                child: FittedBox(
-                                  fit: BoxFit.cover,
-                                  child: SizedBox(
-                                    width: camera.value.previewSize?.height ?? 1,
-                                    height: camera.value.previewSize?.width ?? 1,
-                                    child: CameraPreview(camera),
+                            KeyedSubtree(
+                              key: ValueKey<int>(_cameraEpoch),
+                              child: IgnorePointer(
+                                child: Opacity(
+                                  opacity: 0.45,
+                                  child: FittedBox(
+                                    fit: BoxFit.cover,
+                                    child: SizedBox(
+                                      width: camera.value.previewSize?.height ?? 1,
+                                      height: camera.value.previewSize?.width ?? 1,
+                                      child: CameraPreview(camera),
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           Container(
-                            color: const Color.fromRGBO(0, 0, 0, 0.55),
+                            color: const Color.fromRGBO(0, 0, 0, 0.40),
                           ),
                           Padding(
                             padding: const EdgeInsets.all(28),
