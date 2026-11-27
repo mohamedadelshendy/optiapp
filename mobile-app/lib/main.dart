@@ -238,9 +238,9 @@ class _VoiceCaptureHomePageState extends State<VoiceCaptureHomePage>
             usageType: AndroidUsageType.assistanceSonification,
             audioFocus: AndroidAudioFocus.none,
           ),
-          iOS: const AudioContextIOS(
+          iOS: AudioContextIOS(
             category: AVAudioSessionCategory.ambient,
-            options: <AVAudioSessionOptions>{
+            options: const <AVAudioSessionOptions>{
               AVAudioSessionOptions.mixWithOthers,
             },
           ),
